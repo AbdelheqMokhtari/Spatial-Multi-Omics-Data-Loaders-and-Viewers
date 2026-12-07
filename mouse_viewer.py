@@ -41,4 +41,4 @@ if img_path and img_path.exists():
 plt.tight_layout()
 out_plot = data_dir / "mouse_brain_overview.png"
 plt.savefig(out_plot, dpi=150)
-print("Saved preview to:", out_plot)
+print("Saved preview to + images:", out_plot)

@@ -33,7 +33,7 @@ sio.savemat(
     do_compression=True,
 )
 
-# Modality 2: Images
+# Modality 2: Images (2 Images)
 spatial_info = adata.uns.get("spatial", {}).get(sample_id, {})
 images_dict = spatial_info.get("images", {})
 scalefactors = spatial_info.get("scalefactors", {})
