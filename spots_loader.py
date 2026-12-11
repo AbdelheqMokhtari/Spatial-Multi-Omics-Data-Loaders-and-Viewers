@@ -1,110 +1,87 @@
-from pathlib import Path
-import shutil
-import tarfile
-import urllib.request
+"""SPOTS - mouse spleen (Ben-Chetrit et al. 2023, Nat. Biotechnol. 41:788).
+
+CRCT paper: "simultaneously sequenced mouse spleen tissue samples, with transcriptome,
+proteome sequencing, and retaining 2568 spots."
+
+Sources
+  * Omics (RNA + ADT, 2568 spots): SpatialGlue Zenodo 10362607 ``Dataset1_Mouse_Spleen1``.
+  * Histology: GEO GSE198353 ``spleen_replicate_1_spatial.tar.gz`` (all 2568 barcodes are in-tissue
+    spots of replicate 1).
+  * Labels: the paper and its references provide **no** ground truth for this dataset.
+"""
+import json
+
+import anndata as ad
 import numpy as np
-import pandas as pd
-import scanpy as sc
-from PIL import Image
-from scipy import io as sio, sparse
 
-out_dir = Path("./data/spots_spleen_rep1")
-mod1_dir = out_dir / "modality_1_gene_expression"
-mod2_dir = out_dir / "modality_2_images"
-mod3_dir = out_dir / "modality_3_spatial_coords"
-raw_dir = out_dir / "_raw"
+import common as C
 
-for d in (mod1_dir, mod2_dir, mod3_dir, raw_dir):
-    d.mkdir(parents=True, exist_ok=True)
+NAME = "spots_spleen"
+PAPER_N_SPOTS = 2568
+GEO_FILE = "GSE198353_spleen_replicate_1_spatial.tar.gz"
+GEO_URL = f"https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198353/suppl/{GEO_FILE}"
 
-base_url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198353/suppl"
-downloads = {
-    "gex.h5": f"{base_url}/GSE198353_spleen_rep_1_filtered_feature_bc_matrix.h5",
-    "spatial.tar.gz": f"{base_url}/GSE198353_spleen_replicate_1_spatial.tar.gz",
-}
+sg = C.ensure_spatialglue() / "Dataset1_Mouse_Spleen1"
+geo_dir = C.SOURCES_DIR / "geo_GSE198353_SPOTS"
+tar_path = C.ensure_file(GEO_URL, geo_dir / GEO_FILE)
+spatial_dir = C.extract_tar(tar_path, geo_dir / "replicate_1") / "spatial"
 
-for fname, url in downloads.items():
-    dest = raw_dir / fname
-    if not dest.exists():
-        print(f"Downloading {fname}...")
-        urllib.request.urlretrieve(url, dest)
+rna = ad.read_h5ad(sg / "adata_RNA.h5ad")
+adt = ad.read_h5ad(sg / "adata_ADT.h5ad")
+rna.var_names_make_unique()
+assert rna.obs_names.equals(adt.obs_names)
+spot_ids = rna.obs_names.astype(str).to_numpy()
 
-spatial_extract_dir = raw_dir / "spatial_extracted"
-spatial_extract_dir.mkdir(exist_ok=True)
-with tarfile.open(raw_dir / "spatial.tar.gz", "r:gz") as tar:
-    tar.extractall(path=spatial_extract_dir)
+w = C.DatasetWriter(NAME)
+w.check("n_spots == paper (2568)", len(spot_ids) == PAPER_N_SPOTS, f"{len(spot_ids)}")
+w.save_omics(spot_ids, rna.X, rna.var_names, extra={"adt": (adt.X, adt.var_names)})
 
-adata = sc.read_10x_h5(raw_dir / "gex.h5")
-adata.var_names_make_unique()
+pos = C.visium_positions(spatial_dir / "tissue_positions_list.csv")
+sf = json.loads((spatial_dir / "scalefactors_json.json").read_text())
+matched = np.isin(spot_ids, pos.index)
+w.check("all spots found in GEO tissue_positions", bool(matched.all()), f"{matched.sum()}/{len(spot_ids)}")
+p = pos.loc[spot_ids]
+w.check("all spots in_tissue", bool((p["in_tissue"] == 1).all()))
+w.check("SpatialGlue coords == array_row/col",
+        bool(np.array_equal(np.asarray(rna.obsm["spatial"]), p[["array_row", "array_col"]].to_numpy())))
 
-# Locate tissue positions & scale factors inside extracted spatial archive
-pos_candidates = list(spatial_extract_dir.rglob("*tissue_positions*.csv"))
-scale_candidates = list(spatial_extract_dir.rglob("*scalefactors*.json"))
-img_candidates = list(spatial_extract_dir.rglob("*.png")) + list(spatial_extract_dir.rglob("*.tif"))
+w.save_image(spatial_dir / "tissue_hires_image.png", "hires.png")
+w.save_image(spatial_dir / "tissue_lowres_image.png", "lowres.png")
+w.save_image_info({
+    "kind": "10x Visium H&E (tissue_hires / tissue_lowres) of spleen replicate 1",
+    "files": ["hires.png", "lowres.png"],
+    "source": f"GEO GSE198353 ({GEO_FILE})",
+    "scalefactors": sf,
+    "pixel_coords": "modality_3 pixel_coords_hires = [x, y] = [pxl_col, pxl_row] * tissue_hires_scalef",
+})
 
-coords = np.zeros((adata.n_obs, 2), dtype=np.float64)
-matched_count = 0
-if pos_candidates:
-    pos_path = pos_candidates[0]
-    # Visium tissue_positions_list.csv has no header; tissue_positions.csv has header
-    first_line = pos_path.read_text(errors="ignore").splitlines()[0]
-    has_header = "barcode" in first_line.lower()
-    pos_df = pd.read_csv(pos_path, header=0 if has_header else None)
-    if not has_header:
-        pos_df.columns = [
-            "barcode",
-            "in_tissue",
-            "array_row",
-            "array_col",
-            "px_row_fullres",
-            "px_col_fullres",
-        ][: pos_df.shape[1]]
-    pos_df = pos_df.set_index("barcode")
-    common = adata.obs_names.intersection(pos_df.index)
-    matched_count = len(common)
-    idx_map = {bc: i for i, bc in enumerate(adata.obs_names)}
-    for bc in common:
-        row = pos_df.loc[bc]
-        # Store [x, y] -> [px_col_fullres, px_row_fullres]
-        coords[idx_map[bc], 0] = float(row.iloc[-1])
-        coords[idx_map[bc], 1] = float(row.iloc[-2])
-
-spot_ids = adata.obs_names.astype(str).to_numpy()
-gene_names = adata.var_names.astype(str).to_numpy()
-
-# Modality 1: Gene expression (.mat)
-raw_x = adata.X.tocsr() if sparse.issparse(adata.X) else np.asarray(adata.X, dtype=np.float32)
-sio.savemat(
-    mod1_dir / "gene_expression.mat",
-    {"gene_expression": raw_x, "spot_ids": spot_ids, "gene_names": gene_names},
-    do_compression=True,
+px_full = p[["pxl_col_in_fullres", "pxl_row_in_fullres"]].to_numpy(dtype=float)
+w.save_coords(
+    spot_ids,
+    np.asarray(rna.obsm["spatial"], dtype=float),
+    extra={
+        "array_row_col": p[["array_row", "array_col"]].to_numpy(dtype=float),
+        "pixel_coords_fullres": px_full,
+        "pixel_coords_hires": px_full * sf["tissue_hires_scalef"],
+        "pixel_coords_lowres": px_full * sf["tissue_lowres_scalef"],
+        "spot_diameter_fullres": sf["spot_diameter_fullres"],
+        "tissue_hires_scalef": sf["tissue_hires_scalef"],
+        "tissue_lowres_scalef": sf["tissue_lowres_scalef"],
+    },
 )
 
-# Modality 2: Images
-saved_imgs = []
-for src in img_candidates:
-    dst = mod2_dir / src.name
-    if src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-        shutil.copy2(src, dst)
-        saved_imgs.append(dst.name)
-    elif src.suffix.lower() in {".tif", ".tiff"}:
-        with Image.open(src) as im:
-            arr = np.asarray(im)
-            if arr.dtype != np.uint8:
-                arr = np.clip(arr, 0, 255).astype(np.uint8)
-            png_dst = mod2_dir / f"{src.stem}.png"
-            Image.fromarray(arr).save(png_dst)
-            saved_imgs.append(png_dst.name)
-
-# Modality 3: Spatial coordinates (.mat)
-mat3_data = {"spatial_coords": coords, "spot_ids": spot_ids}
-if scale_candidates:
-    import json
-    sf = json.loads(scale_candidates[0].read_text())
-    for k, v in sf.items():
-        safe_k = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(k))
-        mat3_data[safe_k] = v
-
-sio.savemat(mod3_dir / "spatial_coords.mat", mat3_data, do_compression=True)
-print(f"Loaded SPOTS: {adata.shape[0]} spots x {adata.shape[1]} genes | Matched coords: {matched_count}")
-print(f"Saved images: {saved_imgs}")
+w.save_labels(
+    spot_ids,
+    None,
+    available=False,
+    label_type="none",
+    source="not provided by CRCT, PRAGA, SpatialGlue or Ben-Chetrit et al.",
+    notes="No ground-truth annotation is published for SPOTS spleen; CRCT reports no labelled metrics for it. "
+          "All labels are -1.",
+)
+w.finish(
+    paper="CRCT AAAI 2026 - SPOTS",
+    reference="Ben-Chetrit et al. 2023 Nat Biotechnol 41:788 (GEO GSE198353)",
+    omics_source="SpatialGlue Zenodo 10362607 Dataset1_Mouse_Spleen1",
+    image_source="GEO GSE198353 spleen replicate 1",
+)
