@@ -5,13 +5,13 @@ import time
 
 project_root = Path(__file__).resolve().parent
 
-# Dataset names matching your loaders and data directories
+# Dataset names matching loaders and ./data/<dataset>/ directories
 datasets = [
-    ("hln", ["./data/hln", "./data/hln_visium"]),
-    ("mouse", ["./data/mouse_brain_anterior", "./data/mouse"]),
-    ("spots", ["./data/spots_spleen_rep1", "./data/spots"]),
-    ("stereo", ["./data/stereo_cite_seq", "./data/stereo"]),
-    ("spatioalglue_sim", ["./data/spatialglue_sim", "./data/spatioalglue_sim"]),
+    ("hln", ["./data/hln"]),
+    ("mouse", ["./data/mouse_brain"]),
+    ("spots", ["./data/spots_spleen"]),
+    ("stereo", ["./data/stereo_cite_seq_thymus"]),
+    ("spatioalglue_sim", ["./data/simulation"]),
 ]
 
 
